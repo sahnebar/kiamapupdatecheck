@@ -14,6 +14,7 @@ Sobald Kia ein neues Update für Ihre Fahrzeug-Identifizierungsnummer (FIN / VIN
 - **Intelligente Zustandsverwaltung**: Speichert die zuletzt gemeldete Version in `kia_update_state.json` – keine wiederholten Spam-Nachrichten bei unverändertem Stand.
 - **Flexible Konfiguration**: Kann über CLI-Argumente, Umgebungsvariablen oder eine `.env`-Datei gesteuert werden.
 - **Automatisierungsbereit**: Perfekt für Cronjobs oder systemd-Timer (z. B. monatliche Ausführung).
+- **Obsidian-Aufgabe (optional)**: Bei einem neuen Update eine Aufgabe zur Prüfung/Installation einen Kalendermonat nach der Erkennung anlegen.
 
 ---
 
@@ -99,6 +100,28 @@ Oder in Ihrer Benutzer-Crontab (`crontab -e`):
 ```
 
 ---
+
+## Obsidian-Aufgabenintegration
+
+Wenn auf demselben Linux-Rechner bereits der Obsidian-Aufgabendienst läuft,
+aktiviert `KIA_TASK_CORE_SOCKET=/run/obsidian-task-core/core.sock` in `.env`
+die Aufgabenintegration. Der Checker schreibt über diesen Dienst in
+`01_Tasks/Active_Tasks.md`; der Dienst übernimmt Sperren und Vault-Git-Sync.
+
+Jede neuere Kia-Version erzeugt genau eine Aufgabe „Kia EV6 Software-Update
+11.2026 prüfen / installieren“ (Fahrzeug und Version entsprechend der Antwort).
+Der geplante Termin liegt einen **Kalendermonat nach der Erkennung**, nach
+Ortsdatum in `Europe/Berlin`: 01.12.2026 → 01.01.2027, 31.01. → letzter Februartag.
+Der Termin wird als Planung (`⏳`) gespeichert. Die Aufgabe gehört zu Projekt 15
+und enthält den Link zur offiziellen Update-Mitteilung.
+
+Die Aufgabenanlage funktioniert auch, wenn die Version bereits per Telegram
+gemeldet wurde. Ein identischer Auftrag wird bei Fehlern erneut versucht;
+der ursprüngliche Termin bleibt erhalten. Der Aufgabendienst verhindert mit
+einer stabilen Kennung pro Fahrzeug und Version doppelte Aufgaben, auch nach
+Erledigung oder Archivierung. Ein ausstehender Aufgaben-/Git-Abgleich führt zu
+einem Fehlerstatus des Prüflaufs; Telegram und Aufgabenanlage bleiben unabhängig.
+`--status`, `--test-telegram` und `--force-notify` legen keine Aufgaben an.
 
 ## 📱 Beispiel einer Telegram-Benachrichtigung
 

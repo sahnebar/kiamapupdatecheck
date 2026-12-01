@@ -18,6 +18,8 @@ import urllib.request
 import urllib.parse
 from datetime import datetime
 
+from obsidian_tasks import ensure_update_task, persist_state
+
 # Standard-Pfade
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(BASE_DIR, "kia_update_state.json")
@@ -70,7 +72,8 @@ def get_config(cli_args, env_vars):
         "chat_id": pick(cli_args.chat_id, "TELEGRAM_CHAT_ID", ""),
         "brand": pick(None, "KIA_BRAND", "KM"),
         "region": pick(None, "KIA_REGION", "EU"),
-        "lang": pick(None, "KIA_LANG", "DE")
+        "lang": pick(None, "KIA_LANG", "DE"),
+        "task_core_socket": pick(None, "KIA_TASK_CORE_SOCKET", ""),
     }
 
 
@@ -119,11 +122,7 @@ def load_state():
 
 def save_state(state):
     """Speichert den aktuellen Zustand."""
-    try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2, ensure_ascii=False)
-    except Exception as e:
-        print(f"[ERROR] Fehler beim Speichern der State-Datei: {e}", file=sys.stderr)
+    persist_state(STATE_FILE, state)
 
 
 def send_telegram(bot_token, chat_id, text):
@@ -287,7 +286,16 @@ def run_check(config, force_notify=False, verbose=True):
         if verbose:
             print(f"Fahrzeug-Software ist auf dem neuesten Stand ({format_month_year(installed_tuple)}). Kein Update erforderlich.")
 
+    task_error = None
+    if is_newer and not force_notify:
+        try:
+            ensure_update_task(state, info, config.get("task_core_socket"), STATE_FILE)
+        except Exception as exc:
+            task_error = exc
+            print(f"[ERROR] Obsidian-Aufgabe: {exc}", file=sys.stderr)
     save_state(state)
+    if task_error is not None:
+        raise RuntimeError("Kia-Aufgabe ausstehend; nächster Prüflauf wiederholt den Auftrag") from task_error
     return is_newer
 
 
