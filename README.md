@@ -11,7 +11,7 @@ Sobald Kia ein neues Update für Ihre Fahrzeug-Identifizierungsnummer (FIN / VIN
 - **Offizielle Kia Schnittstelle**: Fragt die Update-Server von Kia direkt anhand der VIN/FIN Ihres Fahrzeugs ab.
 - **Keine externen Abhängigkeiten**: Reines Python 3 (`urllib`, `json`, `argparse`). Keine `pip install`-Module erforderlich.
 - **Telegram-Benachrichtigung**: Informiert umgehend mit formatiertem Markdown-Bericht über neue Versionen, Build-Nummern und Changelogs.
-- **Intelligente Zustandsverwaltung**: Speichert die zuletzt gemeldete Version in `kia_update_state.json` – keine wiederholten Spam-Nachrichten bei unverändertem Stand.
+- **Einmalige Meldung pro Veröffentlichungsmonat**: Der Checker merkt sich erfolgreich gesendete Meldungen in `kia_update_state.json`. Eine Rückmeldung nach der Installation ist optional.
 - **Flexible Konfiguration**: Kann über CLI-Argumente, Umgebungsvariablen oder eine `.env`-Datei gesteuert werden.
 - **Automatisierungsbereit**: Perfekt für Cronjobs oder systemd-Timer (z. B. monatliche Ausführung).
 - **Obsidian-Aufgabe (optional)**: Bei einem neuen Update eine Aufgabe zur Prüfung/Installation einen Kalendermonat nach der Erkennung anlegen.
@@ -41,12 +41,15 @@ Tragen Sie in der `.env`-Datei Ihre Fahrzeug-FIN sowie optional Ihre Telegram-Zu
 # Fahrzeug-Identifizierungsnummer (FIN / VIN)
 KIA_VIN=KNA... (Ihre 17-stellige FIN)
 
-# Aktuell im Fahrzeug installierte Version (z. B. 07.2026)
+# Manueller Ausgangswert für die erste Prüfung (z. B. 07.2026)
 KIA_INSTALLED_VERSION=2026.07
 
 # Telegram-Benachrichtigung (Optional)
 TELEGRAM_BOT_TOKEN=123456789:ABCdefGHIjklMNOpqrSTUvwxyz
 TELEGRAM_CHAT_ID=123456789
+
+# Nur Telegram, keine Aufgaben
+KIA_TASK_CORE_SOCKET=
 ```
 
 ### 3. Skript ausführbar machen & testen
@@ -74,13 +77,32 @@ chmod +x check_kia_update.py
 | `--status` | Gibt den lokalen Status sowie die aktuell bei Kia online verfügbare Version in der Konsole aus. |
 | `--test-telegram` | Sendet eine Testnachricht an Telegram zur Überprüfung von Bot-Token und Chat-ID. |
 | `--force-notify` | Erzwingt das Senden einer Benachrichtigung für die aktuelle Online-Version (Vorschau). |
-| `--set-installed <VER>` | Aktualisiert die installierte Baseline-Version nach einem erfolgten Auto-Update (z. B. `08.2026`). |
+| `--set-installed <VER>` | Optional einen manuell bestätigten Stand eintragen (z. B. `08.2026`). |
 | `--vin <FIN>` | Übergibt die FIN/VIN direkt als CLI-Parameter statt über `.env`. |
 | `--installed <VER>` | Übergibt die installierte Version direkt per Parameter. |
 | `--token <TOKEN>` | Übergibt den Telegram-Token per Parameter. |
 | `--chat-id <ID>` | Übergibt die Telegram-Chat-ID per Parameter. |
 
 ---
+
+## Wann kommt die nächste Meldung?
+
+Der Checker fragt mit der FIN den veröffentlichten Softwarestand bei Kia ab.
+Er kann den tatsächlichen Installationsstand im Fahrzeug nicht auslesen.
+Für die nächste Meldung zählt der neuere der beiden Monate, die lokal als
+installiert und als erfolgreich per Telegram gemeldet gespeichert sind.
+
+Beispiel mit dem Ausgangswert 07.2026 und der letzten Meldung 11.2026.
+Auch ohne Eingabe nach der Installation bleiben `2026.11`, `11.2026` und
+ältere Angebote still. Erst ein späterer Monat löst eine Meldung aus.
+Weitere Builds desselben Monats lösen keine zusätzliche Meldung aus.
+Bei einem Versandfehler bleibt der Meldestand erhalten. Der nächste
+reguläre Lauf versucht es erneut, sofern das Angebot weiterhin neuer ist.
+
+`--status` fragt Kia ab, ohne den Meldestand zu ändern. `--force-notify`
+sendet auch bekannte Angebote. Ein erfolgreicher Versand kann den
+gespeicherten Meldestand erhöhen, aber niemals zurücksetzen.
+Die Statusdatei gehört zu einem Fahrzeug und muss zwischen Läufen erhalten bleiben.
 
 ## ⏰ Automatisierung (Monatlicher Cronjob)
 
@@ -131,9 +153,8 @@ einem Fehlerstatus des Prüflaufs; Telegram und Aufgabenanlage bleiben unabhäng
 Für Ihren EV6 steht ein neues Infotainment- & Navigations-Update bereit:
 
 • Fahrzeug: EV6 (EV6 2025~2026)
-• FIN (VIN): `KNA...`
 • System: ccNC Navigation
-• Bisher installiert: Veröffentlichungsmonat 07.2026
+• Bisher bekannter Stand: 07.2026
 • Neue Version: Veröffentlichungsmonat 11.2026
 
 Software-Builds:

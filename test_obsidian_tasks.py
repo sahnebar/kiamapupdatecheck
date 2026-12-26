@@ -1,5 +1,7 @@
+from contextlib import ExitStack
 import copy
 from datetime import date
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -113,15 +115,17 @@ class CheckerTests(unittest.TestCase):
 
     def test_already_notified_release_still_creates_task(self):
         with patch.object(checker, "ensure_update_task") as ensure, patch.object(checker, "send_telegram") as telegram:
-            self.assertTrue(checker.run_check(self.config, verbose=False))
+            self.assertFalse(checker.run_check(self.config, verbose=False))
         ensure.assert_called_once()
         telegram.assert_not_called()
 
     def test_current_vehicle_has_no_task(self):
         self.state["installed_version"] = "2026.11"
-        with patch.object(checker, "ensure_update_task") as ensure:
+        self.state["last_notified_version"] = "2026.10"
+        with patch.object(checker, "ensure_update_task") as ensure, patch.object(checker, "send_telegram") as telegram:
             self.assertFalse(checker.run_check(self.config, verbose=False))
         ensure.assert_not_called()
+        telegram.assert_not_called()
 
     def test_force_notification_does_not_create_task(self):
         with patch.object(checker, "ensure_update_task") as ensure, patch.object(checker, "send_telegram", return_value=True):
@@ -141,6 +145,84 @@ class CheckerTests(unittest.TestCase):
         with patch.object(checker, "ensure_update_task") as ensure, patch.object(checker, "send_telegram", return_value=False):
             checker.run_check(self.config, verbose=False)
         ensure.assert_called_once()
+
+
+class TelegramOnlyTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        temporary = stack.enter_context(tempfile.TemporaryDirectory())
+        self.config = {"vin": INFO["vin"], "bot_token": "", "chat_id": "", "task_core_socket": ""}
+        stack.enter_context(patch.object(checker, "STATE_FILE", str(Path(temporary) / "state.json")))
+        checker.save_state({"installed_version": "2026.07", "last_notified_version": "2026.11"})
+        self.telegram = stack.enter_context(patch.object(checker, "send_telegram", return_value=True))
+        self.fetch = stack.enter_context(patch.object(checker, "fetch_kia_update_info", return_value=INFO))
+        self.rpc = stack.enter_context(patch.object(tasks, "_rpc"))
+
+    def check(self, raw, force=False):
+        month = checker.parse_version_tuple(raw)
+        self.fetch.return_value = dict(INFO, post_date_raw=raw, post_date_tuple=month,
+                                       post_date_formatted=checker.format_month_year(month))
+        result = checker.run_check(self.config, force_notify=force, verbose=False)
+        self.rpc.assert_not_called()
+        state = checker.load_state()
+        self.assertNotIn("obsidian_tasks", state)
+        self.assertEqual(state["installed_version"], "2026.07")
+        return result
+
+    def test_only_newer_months_notify_across_restarts(self):
+        for raw in ("11.2026", "2026.10", "2026.11"):
+            self.assertFalse(self.check(raw))
+        self.telegram.assert_not_called()
+        self.assertTrue(self.check("2026.12"))
+        message = self.telegram.call_args.args[-1]
+        self.assertIn("11.2026", message)
+        self.assertNotIn("installiert", message.lower())
+        self.assertNotIn(INFO["vin"], message)
+        self.assertFalse(self.check("12.2026"))
+        self.assertTrue(self.check("01.2027"))
+        self.assertFalse(self.check("2027.01"))
+        self.assertEqual(self.telegram.call_count, 2)
+
+    def test_failed_delivery_retries_until_success(self):
+        self.telegram.side_effect = [False, True]
+        self.assertTrue(self.check("2026.12"))
+        self.assertEqual(checker.load_state()["last_notified_version"], "2026.11")
+        self.assertTrue(self.check("2026.12"))
+        self.assertFalse(self.check("2026.12"))
+        self.assertEqual(self.telegram.call_count, 2)
+
+    def test_force_older_release_does_not_lower_notification_threshold(self):
+        self.check("2026.10", force=True)
+        self.assertEqual(checker.load_state()["last_notified_version"], "2026.11")
+        self.assertFalse(self.check("2026.11"))
+        self.telegram.assert_called_once()
+
+    def test_unreadable_state_prevents_duplicate_notification(self):
+        path = Path(checker.STATE_FILE)
+        path.write_text("{")
+        with self.assertRaisesRegex(RuntimeError, "nicht lesbar"):
+            self.check("2026.11")
+        self.telegram.assert_not_called()
+        self.assertEqual(path.read_text(), "{")
+
+    def test_invalid_month_is_rejected(self):
+        for raw in ("2027.13", "00.2027", None, "kein Monat"):
+            self.assertEqual(checker.parse_version_tuple(raw), (0, 0))
+
+    def test_status_reports_already_notified_without_side_effects(self):
+        with ExitStack() as stack:
+            stack.enter_context(patch("sys.argv", ["checker", "--status"]))
+            output = stack.enter_context(patch("sys.stdout", new_callable=io.StringIO))
+            stack.enter_context(patch.object(checker, "load_env_file", return_value={}))
+            stack.enter_context(patch.object(checker, "get_config", return_value=self.config))
+            save = stack.enter_context(patch.object(checker, "save_state"))
+            ensure = stack.enter_context(patch.object(checker, "ensure_update_task"))
+            checker.main()
+        self.assertIn("bereits gemeldet", output.getvalue().lower())
+        self.telegram.assert_not_called()
+        save.assert_not_called()
+        ensure.assert_not_called()
 
 
 if __name__ == "__main__":

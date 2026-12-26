@@ -81,16 +81,15 @@ def parse_version_tuple(date_str):
     """
     Konvertiert Datumsangaben wie '2026.07' oder '07.2026' in ein vergleichbares Tuple (YYYY, MM).
     """
-    if not date_str:
+    if not isinstance(date_str, str):
         return (0, 0)
     parts = date_str.strip().replace("-", ".").replace("/", ".").split(".")
     if len(parts) >= 2:
         try:
             p1, p2 = int(parts[0]), int(parts[1])
-            if p1 > 1000:  # Format YYYY.MM
-                return (p1, p2)
-            else:  # Format MM.YYYY
-                return (p2, p1)
+            year, month = (p1, p2) if p1 > 1000 else (p2, p1)
+            if 1000 < year <= 9999 and 1 <= month <= 12:
+                return (year, month)
         except ValueError:
             pass
     return (0, 0)
@@ -110,8 +109,8 @@ def load_state():
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 return json.load(f)
-        except Exception as e:
-            print(f"[WARN] Konnte State-Datei nicht laden: {e}", file=sys.stderr)
+        except (OSError, ValueError) as e:
+            raise RuntimeError("Kia-Status nicht lesbar. Keine Meldung und kein Überschreiben.") from e
     return {
         "installed_version": None,
         "last_notified_version": None,
@@ -190,6 +189,9 @@ def fetch_kia_update_info(config):
     primary_sw = sw_info_list[0] if sw_info_list else {}
 
     raw_post_date = primary_sw.get("postDate", "")
+    release = parse_version_tuple(raw_post_date)
+    if release == (0, 0):
+        raise ValueError("Kia liefert keinen gültigen Veröffentlichungsmonat.")
     noti_enc = primary_sw.get("notiNoEnc") or car_data.get("usrSwNotiNoEnc") or ""
     notice_url = f"{KIA_NOTICE_BASE_URL}/{noti_enc}" if noti_enc else "https://update.kia.com/EU/DE/search"
 
@@ -199,15 +201,27 @@ def fetch_kia_update_info(config):
         "generation_name": car_data.get("genNm", ""),
         "platform_name": primary_sw.get("pfmNm", "Infotainment"),
         "post_date_raw": raw_post_date,
-        "post_date_tuple": parse_version_tuple(raw_post_date),
-        "post_date_formatted": format_month_year(parse_version_tuple(raw_post_date)),
+        "post_date_tuple": release,
+        "post_date_formatted": format_month_year(release),
         "sw_versions": primary_sw.get("swVer", []),
         "notice_url": notice_url,
         "checked_at": datetime.now().isoformat()
     }
 
 
-def build_update_message(info, installed_ver_str):
+def release_status(latest, installed, notified):
+    """Der Meldestand kann dem manuell erfassten Fahrzeugstand voraus sein."""
+    baseline = max(installed, notified)
+    if latest > baseline:
+        return "Neuer Veröffentlichungsmonat verfügbar"
+    if latest < baseline:
+        return "Älter als der bekannte Stand. Keine neue Meldung."
+    if latest == notified:
+        return "Bereits gemeldet. Keine neuere Veröffentlichung."
+    return "Keine neuere Veröffentlichung als der eingetragene Stand."
+
+
+def build_update_message(info, baseline_str):
     """Erstellt den formatierten Markdown-Text für Telegram."""
     sw_vers_str = "\n".join([f"• `{v}`" for v in info['sw_versions'][:4]])
     
@@ -215,9 +229,8 @@ def build_update_message(info, installed_ver_str):
         f"🚗 *Neues Kia Software-Update verfügbar!*\n\n"
         f"Für Ihren *{info['vehicle_name']}* steht ein neues Infotainment- & Navigations-Update bereit:\n\n"
         f"• *Fahrzeug:* {info['vehicle_name']} ({info['generation_name']})\n"
-        f"• *FIN (VIN):* `{info['vin']}`\n"
         f"• *System:* {info['platform_name']}\n"
-        f"• *Bisher installiert:* Veröffentlichungsmonat {installed_ver_str}\n"
+        f"• *Bisher bekannter Stand:* {baseline_str}\n"
         f"• *Neue Version:* *Veröffentlichungsmonat {info['post_date_formatted']}*\n"
     )
 
@@ -234,16 +247,16 @@ def build_update_message(info, installed_ver_str):
 
 
 def run_check(config, force_notify=False, verbose=True):
-    """Führt die Update-Prüfung durch."""
+    """Meldet neuere Veröffentlichungen, ohne eine Installation anzunehmen."""
     state = load_state()
-    
-    # Installierte Version ermitteln: Entweder aus Config oder State
     installed_ver_str = state.get("installed_version") or config.get("installed_version", "2026.07")
     installed_tuple = parse_version_tuple(installed_ver_str)
+    notified_tuple = parse_version_tuple(state.get("last_notified_version"))
+    baseline = max(installed_tuple, notified_tuple)
 
     if verbose:
-        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Prüfe Kia Update für VIN {config['vin']}...")
-        print(f"Installierte Version laut Konfiguration: {format_month_year(installed_tuple)} ({installed_ver_str})")
+        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Prüfe Kia-Updates ...")
+        print(f"Vergleichsstand für Telegram: {format_month_year(baseline)}")
 
     info = fetch_kia_update_info(config)
     latest_tuple = info["post_date_tuple"]
@@ -252,44 +265,32 @@ def run_check(config, force_notify=False, verbose=True):
     state["last_checked"] = datetime.now().isoformat()
     state["latest_data"] = info
 
-    is_newer = latest_tuple > installed_tuple
-    already_notified = (state.get("last_notified_version") == info["post_date_raw"])
+    is_newer = latest_tuple > baseline
 
     if verbose:
         print(f"Aktuell online verfügbar: Veröffentlichungsmonat {info['post_date_formatted']} ({info['post_date_raw']})")
         if info['sw_versions']:
             print(f"Software-Versionen online: {', '.join(info['sw_versions'])}")
+        print(release_status(latest_tuple, installed_tuple, notified_tuple))
 
-    if force_notify:
-        print("Sende Telegram-Benachrichtigung (force-notify)...")
-        msg = build_update_message(info, format_month_year(installed_tuple))
+    if force_notify or is_newer:
+        msg = build_update_message(info, format_month_year(baseline))
         success = send_telegram(config["bot_token"], config["chat_id"], msg)
         if success:
             print("✅ Telegram-Benachrichtigung erfolgreich versendet!")
-            state["last_notified_version"] = info["post_date_raw"]
+            if latest_tuple > notified_tuple:
+                year, month = latest_tuple
+                state["last_notified_version"] = f"{year:04d}.{month:02d}"
         else:
-            print("❌ Fehler beim Senden der Telegram-Benachrichtigung.")
-    elif is_newer:
-        if not already_notified:
-            print(f"🎉 NEUES UPDATE GEFUNDEN! ({info['post_date_formatted']} > {format_month_year(installed_tuple)})")
-            msg = build_update_message(info, format_month_year(installed_tuple))
-            success = send_telegram(config["bot_token"], config["chat_id"], msg)
-            if success:
-                print("✅ Telegram-Benachrichtigung versendet.")
-                state["last_notified_version"] = info["post_date_raw"]
-            else:
-                print("❌ Fehler beim Senden der Benachrichtigung.")
-        else:
-            if verbose:
-                print(f"Neues Update ({info['post_date_formatted']}) wurde bereits zuvor per Telegram gemeldet.")
-    else:
-        if verbose:
-            print(f"Fahrzeug-Software ist auf dem neuesten Stand ({format_month_year(installed_tuple)}). Kein Update erforderlich.")
+            print("Telegram-Versand nicht bestätigt. Meldestand bleibt unverändert.")
 
+    # Ein noch ausstehender Aufgabenabgleich bleibt auch nach Telegram-Erfolg möglich.
     task_error = None
-    if is_newer and not force_notify:
+    socket_path = config.get("task_core_socket")
+    if (socket_path and not force_notify
+            and latest_tuple > installed_tuple and latest_tuple >= notified_tuple):
         try:
-            ensure_update_task(state, info, config.get("task_core_socket"), STATE_FILE)
+            ensure_update_task(state, info, socket_path, STATE_FILE)
         except Exception as exc:
             task_error = exc
             print(f"[ERROR] Obsidian-Aufgabe: {exc}", file=sys.stderr)
@@ -345,8 +346,10 @@ def main():
         inst_tuple = parse_version_tuple(inst_ver)
         print("=== KIA UPDATE STATUS ===")
         print(f"VIN: {config.get('vin') or 'Nicht konfiguriert'}")
-        print(f"Installierte Version: {format_month_year(inst_tuple)} ({inst_ver})")
-        print(f"Zuletzt benachrichtigt: {state.get('last_notified_version')}")
+        notified = parse_version_tuple(state.get("last_notified_version"))
+        print(f"Manueller Ausgangswert (kein Fahrzeugabruf): {format_month_year(inst_tuple)}")
+        print(f"Zuletzt per Telegram gemeldet: {format_month_year(notified)}")
+        print(f"Vergleichsstand für Telegram: {format_month_year(max(inst_tuple, notified))}")
         print(f"Letzte Prüfung: {state.get('last_checked')}")
         if not config.get("vin"):
             print("⚠️ Keine VIN konfiguriert. Bitte --vin angeben oder in .env setzen.")
@@ -359,10 +362,7 @@ def main():
             if info['sw_versions']:
                 print(f"Software-Builds: {', '.join(info['sw_versions'])}")
             print(f"Changelog-Link: {info['notice_url']}")
-            if latest_tuple > inst_tuple:
-                print("Status: ⚠️ NEUES UPDATE VERFÜGBAR")
-            else:
-                print("Status: 🟢 Aktuell (Kein neues Update)")
+            print(f"Status: {release_status(latest_tuple, inst_tuple, notified)}")
         except Exception as e:
             print(f"Fehler beim Abruf von Kia: {e}")
         return
